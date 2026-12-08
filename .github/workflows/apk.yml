@@ -16,7 +16,7 @@ jobs:
         env:
           KEY: ${{ secrets.DEBUG_KEYSTORE_B64 }}
         run: |
-          test -n "$KEY" || { echo "DEBUG_KEYSTORE_B64 sirri eksik"; exit 1; }
+          if [ -z "$KEY" ]; then echo "::warning::Imza anahtari yok, gecici imzali DENEME APK"; exit 0; fi
           mkdir -p ~/.android
           echo "$KEY" | base64 -d > ~/.android/debug.keystore
       - name: Proje hazirla
