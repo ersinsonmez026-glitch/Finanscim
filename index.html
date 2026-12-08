@@ -1293,7 +1293,10 @@ function load(){
   try{
     const raw = localStorage.getItem(STORAGE_KEY);
     if(raw) s = Object.assign(defaults, JSON.parse(raw));
-  }catch(e){ console.error('load failed', e); }
+  }catch(e){
+    console.error('load failed', e);
+    try{ const bad = localStorage.getItem(STORAGE_KEY); if(bad) localStorage.setItem(STORAGE_KEY+'-bozuk', bad); }catch(_){}
+  }
   // Aylık sayfada "önceki/sonraki ay" ile gezinilen ay (selectedMonth) oturum İÇİNDE kalıcı
   // olarak saklanıyordu, ama bu, uygulama başka bir ayda kapatılıp SONRA (başka bir gün/ay)
   // yeniden açıldığında seçili ayın gerçek "bu ay"ın gerisinde/ilerisinde donup kalmasına yol
@@ -1329,7 +1332,7 @@ function save(){
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     const verify = localStorage.getItem(STORAGE_KEY);
     if(!verify){ storageBroken = true; showStorageWarning(); }
-    else{ updateLastSavedLabel(); }
+    else{ updateLastSavedLabel(); scheduleAutoBackup(); }
   }catch(e){
     console.error('save failed', e);
     storageBroken = true;
@@ -1780,6 +1783,10 @@ function initLongPress(container){
 }
 
 function render(){
+  // Kurulum/PIN tamamlandıysa ara bildirim sayfası yok: doğrudan Ana Sayfa.
+  if(ui.page==='giris' && !needsMandatorySetup() && !isLocked()){
+    ui.page='home'; lockFlow=null; appLockedNow=false; maybeAutoScanMail();
+  }
   $fab.style.display='none';
   $headerAction.style.display='none';
   updateNotifBadge();
@@ -2612,7 +2619,35 @@ function applyTheme(mode){
   else root.removeAttribute('data-theme');
 }
 
-function exportBackup(){
+// ---------- APK (Capacitor) ----------
+function isApk(){ return !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform()); }
+async function writeDocFile(name, data, isText){
+  const opts = { path:'Finanscim/'+name, data, directory:'DOCUMENTS', recursive:true };
+  if(isText) opts.encoding='utf8';
+  try{ return await window.Capacitor.Plugins.Filesystem.writeFile(opts); }
+  catch(e){ // yeniden kurulumdan kalan aynı adlı dosyanın üzerine yazılamayabilir
+    opts.path = 'Finanscim/'+Date.now()+'-'+name;
+    return await window.Capacitor.Plugins.Filesystem.writeFile(opts);
+  }
+}
+let _autoBackupTimer = null;
+function scheduleAutoBackup(){
+  if(!isApk() || needsMandatorySetup()) return;
+  clearTimeout(_autoBackupTimer);
+  _autoBackupTimer = setTimeout(()=>{
+    const day = new Date().toISOString().slice(0,10);
+    writeDocFile('otomatik-yedek-'+day+'.json', JSON.stringify(state), true).catch(e=>console.error('auto backup failed', e));
+  }, 1500);
+}
+async function exportBackup(){
+  if(isApk()){
+    try{
+      const name = 'financim-yedek-' + new Date().toISOString().slice(0,10) + '.json';
+      const r = await writeDocFile(name, JSON.stringify(state, null, 2), true);
+      try{ await window.Capacitor.Plugins.Share.share({ title:name, url:r.uri }); }catch(_){ alert('Yedek Belgeler/Finanscim klasörüne kaydedildi.'); }
+    }catch(e){ alert('Yedek alınamadı: '+e.message); }
+    return;
+  }
   try{
     const data = JSON.stringify(state, null, 2);
     const blob = new Blob([data], {type:'application/json'});
@@ -2748,7 +2783,7 @@ async function handleMailRedirectReturn(){
       state.mailScan.connected = true;
       state.mailScan.account = result.account.username || result.account.name || '';
       save();
-      if(ui.page==='giris' || ui.page==='settings') render();
+      if(ui.page==='home' || ui.page==='settings') render(); else updateNotifBadge();
       scanMailSilently();
     }
   }catch(e){
@@ -2878,7 +2913,7 @@ async function scanMailSilently(manual){
       state.mailScan.seenIds = Array.from(seen).concat(found.map(f=>f.id)).slice(-500);
     }
     save();
-    if(ui.page==='giris' || ui.page==='settings') render();
+    if(ui.page==='home' || ui.page==='settings') render(); else updateNotifBadge();
     if(manual && found.length===0){
       // Teşhis amaçlı: hangi tarih aralığının tarandığını gösteriyoruz, böylece aranan mail o
       // aralığın dışında mı kaldı yoksa metin içinde mi bulunamadı ayırt edilebilsin.
@@ -3209,6 +3244,12 @@ async function exportToExcel(){
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     const stamp = new Date().toISOString().slice(0,10);
+    if(isApk()){
+      const b64 = await new Promise((res,rej)=>{ const fr=new FileReader(); fr.onload=()=>res(String(fr.result).split(',')[1]); fr.onerror=rej; fr.readAsDataURL(blob); });
+      const r = await writeDocFile('financim-tablo-'+stamp+'.xlsx', b64, false);
+      try{ await window.Capacitor.Plugins.Share.share({ url:r.uri }); }catch(_){ alert('Excel dosyası Belgeler/Finanscim klasörüne kaydedildi.'); }
+      return;
+    }
     a.href = url; a.download = 'financim-tablo-' + stamp + '.xlsx';
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
     setTimeout(()=>URL.revokeObjectURL(url), 4000);
@@ -3809,7 +3850,7 @@ function closeModal(){ $modalBackdrop.classList.remove('open'); $modalSheet.inne
 const TIPS_LIST = [
   { icon:'🔒', title:'PIN ile Güvenlik', text:'Ayarlar > Güvenlik bölümünden 4 haneli bir PIN belirleyip uygulamanın açılışta kilitlenmesini sağlayabilirsiniz. Veri yedekleme, geri yükleme ve silme işlemleri için PIN her zaman istenir.' },
   { icon:'💾', title:'Yedekleme ve Geri Yükleme', text:'Verilerinizi Ayarlar bölümünden dışa aktararak yedekleyebilir, telefon değişikliğinde veya veri kaybında aynı dosyayla geri yükleyebilirsiniz.' },
-  { icon:'🔔', title:'Bildirimler', text:'Giriş ekranındaki zil simgesi, yaklaşan veya geciken ödemelerinizi gösterir. Hatırlatma süresini Ayarlar\'dan 1, 3 veya 5 gün olarak ayarlayabilirsiniz.' },
+  { icon:'🔔', title:'Bildirimler', text:'Üstteki zil simgesi, yaklaşan veya geciken ödemelerinizi gösterir. Hatırlatma süresini Ayarlar\'dan 1, 3 veya 5 gün olarak ayarlayabilirsiniz.' },
   { icon:'👆', title:'Hızlı Gezinme', text:'Ekranı sağdan sola kaydırarak geri, soldan sağa kaydırarak ileri gidebilirsiniz. Sayfa başlığındaki ok simgesine dokunmak da aynı şekilde geri götürür.' },
   { icon:'✏️', title:'Görmek ve Düzenlemek İçin Dokunun', text:'Ana sayfadaki kredi, kredi kartı, abonelik, KMH ve borç/alacak satırlarına dokunarak ilgili sayfaya gidip detayları görebilir ve düzenleyebilirsiniz.' },
   { icon:'📊', title:'Piyasa Rakamları', text:'Altın ve döviz kurları uygulama her açıldığında otomatik güncellenir; Piyasa panelindeki güncelle butonuna basarak istediğiniz zaman elle de yenileyebilirsiniz.' },
@@ -4136,10 +4177,11 @@ const modalTemplates = {
     const total = n.overdue.length+n.dueToday.length+n.soon.length;
     return `
     <h3>Bildirimler</h3>
+    ${mailPendingBannerHtml()}
     ${total===0 ? '<p style="color:var(--ink-soft);font-size:13.5px;margin:0 0 14px;">Şu an yaklaşan veya gecikmiş bir ödeme yok.</p>' : '<p style="font-size:11px;color:var(--ink-soft);margin:-6px 0 12px;">Kaldırmak için sola kaydır.</p>'}
     ${section('🔴 Süresi Geçti', n.overdue, 'overdue')}
     ${section('🟠 Bugün Son Gün', n.dueToday, 'today')}
-    ${section('🟡 Yaklaşan (5 gün içinde)', n.soon, 'soon')}
+    ${section('🟡 Yaklaşan ('+(state.notifDaysAhead||5)+' gün içinde)', n.soon, 'soon')}
     <button class="cancel-btn" data-action="close-modal">Kapat</button>
   `; },
   mailScan(){
@@ -4174,7 +4216,7 @@ if($content){
   }, { passive:true });
 }
 document.getElementById('navAiBtn').addEventListener('click', ()=> navigate('ai'));
-document.getElementById('notifBell').addEventListener('click', ()=> navigate('giris'));
+document.getElementById('notifBell').addEventListener('click', ()=> openModal('notifications'));
 document.getElementById('downloadBtn').addEventListener('click', async ()=>{
   try{
     if(typeof claude === 'undefined' || !claude.use){
@@ -4363,7 +4405,7 @@ document.body.addEventListener('click', function(e){
     else{ exportToExcel(); }
     return;
   }
-  if(action==='connect-mail'){ connectMailAccount(); return; }
+  if(action==='connect-mail'){ if(isApk()){ alert('Outlook bağlantısı APK sürümünde henüz desteklenmiyor.'); return; } connectMailAccount(); return; }
   if(action==='disconnect-mail'){ disconnectMailAccount(); return; }
   if(action==='scan-mail-now'){ scanMailSilently(true); return; }
   if(action==='open-mail-review'){ openModal('mailScan'); return; }
@@ -5364,6 +5406,13 @@ function renderAI(){
 function flushAndSave(){
   if(activeInlineCommit) activeInlineCommit();
   save();
+}
+try{ if(navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(()=>{}); }catch(e){}
+if(isApk() && window.Capacitor.Plugins.App){
+  window.Capacitor.Plugins.App.addListener('backButton', ()=>{
+    if($modalBackdrop.classList.contains('open')){ if(lockFlow && lockFlow.target==='modal') endLockFlow(); else closeModal(); return; }
+    if(needsMandatorySetup() || isLocked() || !navigateBack()) window.Capacitor.Plugins.App.exitApp();
+  });
 }
 document.addEventListener('visibilitychange', ()=>{ if(document.hidden) flushAndSave(); });
 window.addEventListener('pagehide', flushAndSave);
