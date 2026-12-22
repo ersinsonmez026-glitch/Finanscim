@@ -864,6 +864,8 @@ function calculateKmhInterest(transactions, uptoDateStr, monthlyRate){
       const days = Math.round((txDate - lastDate) / 86400000);
       if(days>0 && principal>0) totalInterest += principal * dailyRate * days;
     }
+    // cap: ödeme anında birikmiş faiz borca eklendi; o faiz artık anaparada, sayaç sıfırdan başlar.
+    if(tx.cap) totalInterest = 0;
     principal += tx.amount;
     lastDate = txDate;
   }
@@ -881,6 +883,39 @@ function calculateKmhInterest(transactions, uptoDateStr, monthlyRate){
     total: Math.round(totalInterest + bsmv + kkdf),
   };
 }
+/** Ödenecek Borç'u öder: birikmiş faiz borca eklenir, ödeme düşülür. Geri alınabilsin diye k.lastPaid'e yazılır. */
+function payKmh(k){
+  const planned = k.plannedPayment||0;
+  if(!(planned>0)) return;
+  if(!Array.isArray(k.transactions)) k.transactions=[];
+  const rate = k.customMonthlyRate!=null ? k.customMonthlyRate : kmhRateForBank(k.bankCode);
+  const accrued = calculateKmhInterest(k.transactions, todayStr(), rate).total;
+  const before = k.debt||0;
+  const paid = Math.min(planned, before+accrued);
+  const txIds = [uid(), uid()];
+  k.transactions.push({ id:txIds[0], date:todayStr(), amount:accrued, cap:true });
+  k.transactions.push({ id:txIds[1], date:todayStr(), amount:-paid });
+  k.debt = round2(before + accrued - paid);
+  k.lastPaid = { ym:currentYm(), planned, delta:round2(k.debt-before), txIds };
+  k.plannedPayment = 0;
+}
+function unpayKmh(k){
+  const p = k.lastPaid; if(!p) return;
+  k.transactions = (k.transactions||[]).filter(t=>!p.txIds.includes(t.id));
+  k.debt = Math.max(0, round2((k.debt||0) - p.delta));
+  k.plannedPayment = p.planned;
+  k.lastPaid = null;
+}
+// Kart ödemesi: borç, tutardan azsa yalnız gerçekten düşülen kısım yazılır; geri alınca aynı kadar eklenir.
+function payCard(card, st){
+  const d = Math.min(card.totalDebt||0, st.amount||0);
+  card.totalDebt = round2((card.totalDebt||0) - d); st.paidDelta = d; st.status = 'odendi';
+}
+function unpayCard(card, st){
+  card.totalDebt = round2((card.totalDebt||0) + (st.paidDelta!=null ? st.paidDelta : (st.amount||0)));
+  st.paidDelta = null; st.status = 'bekliyor';
+}
+function round2(n){ return Math.round(n*100)/100; }
 /** Basit senaryo hesaplayıcı: "X TL'yi Y gün kullansam ne kadar öderim?" soruları için. */
 function calculateKmhScenario(amount, days, monthlyRate){
   monthlyRate = monthlyRate==null ? KMH_MONTHLY_INTEREST_RATE : monthlyRate;
@@ -889,9 +924,14 @@ function calculateKmhScenario(amount, days, monthlyRate){
 function addDaysStr(dateStr, days){
   const d = new Date(dateStr+'T00:00:00');
   d.setDate(d.getDate()+days);
-  return d.toISOString().slice(0,10);
+  return localISO(d);
 }
-function todayStr(){ return new Date().toISOString().slice(0,10); }
+// Yerel (Türkiye) tarihi: toISOString() UTC verdiği için gece 00:00-03:00 arasında bir önceki günü yazıyordu.
+function localISO(d){ return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
+function todayStr(){ return localISO(new Date()); }
+// Seçilen gün o ayda yoksa (ör. 31 Şubat) ayın son günü esas alınır; tarih sonraki aya kaymaz.
+function clampDay(ym, day){ const [y,m]=ym.split('-').map(Number); return Math.min(day||1, new Date(y, m, 0).getDate()); }
+function dueDateOf(ym, day){ const [y,m]=ym.split('-').map(Number); return new Date(y, m-1, clampDay(ym, day)); }
 
 // ---- KREDİ KARTI FAİZ TAHMİNİ ----
 // KMH'nin aksine kredi kartlarında uygulamada işlem bazlı (transaction) bir geçmiş tutulmuyor —
@@ -943,7 +983,7 @@ function calculateCardInterest(card, ym){
 const LOAN_LATE_MARGIN = 1.30;
 function calculateLoanLateInterest(loan, thisMonthInst){
   if(!thisMonthInst || thisMonthInst.status!=='gecikti') return { days:0, amount:0, total:0 };
-  const dueDate = new Date(...thisMonthInst.ym.split('-').map((v,idx)=>idx===1?Number(v)-1:Number(v)), loan.dueDay||1);
+  const dueDate = dueDateOf(thisMonthInst.ym, loan.dueDay);
   const today = new Date(new Date().setHours(0,0,0,0));
   const days = Math.max(1, Math.round((today - dueDate) / 86400000));
   const baseRate = loan.infoInterestRate!=null ? (loan.infoInterestRate/100)*LOAN_LATE_MARGIN : CARD_LATE_MONTHLY_INTEREST_RATE;
@@ -959,7 +999,7 @@ function calculateLoanLateInterest(loan, thisMonthInst){
 function calculateBillLateFee(bill, ym){
   const r = billRecord(bill, ym);
   if(r.status!=='gecikti' || !(r.amount>0)) return { days:0, amount:0 };
-  const dueDate = new Date(...ym.split('-').map((v,idx)=>idx===1?Number(v)-1:Number(v)), bill.dueDay||1);
+  const dueDate = dueDateOf(ym, bill.dueDay);
   const today = new Date(new Date().setHours(0,0,0,0));
   const days = Math.max(1, Math.round((today - dueDate) / 86400000));
   const amount = r.amount * (CARD_LATE_MONTHLY_INTEREST_RATE/30) * days;
@@ -1166,7 +1206,8 @@ function buildDateFromWheel(idPrefix){
   const d = parseInt(wheelValue(idPrefix+'_d'))||1;
   const m = parseInt(wheelValue(idPrefix+'_m'))||1;
   const y = parseInt(wheelValue(idPrefix+'_y'))||new Date().getFullYear();
-  return y+'-'+String(m).padStart(2,'0')+'-'+String(d).padStart(2,'0');
+  const ym = y+'-'+String(m).padStart(2,'0');
+  return ym+'-'+String(clampDay(ym, d)).padStart(2,'0');
 }
 function initSwipeDelete(root){
   root.querySelectorAll('.notif-wrap').forEach(wrap=>{
@@ -1314,6 +1355,19 @@ function load(){
     if(!Array.isArray(k.transactions)){
       k.transactions = (k.debt>0) ? [{ id:uid(), date:todayStr(), amount:k.debt }] : [];
     }
+    // Eski sürümde ödeme sırasında borca eklenen faiz işaretsizdi (sonraki ödemede ikinci kez ekleniyordu):
+    // aynı gün "+faiz, -ödeme" çifti, tutarı o günkü faize eşitse işaretlenir.
+    const rate = k.customMonthlyRate!=null ? k.customMonthlyRate : kmhRateForBank(k.bankCode);
+    k.transactions.forEach((t,i)=>{
+      const n = k.transactions[i+1];
+      if(t.cap || i===0 || !n || !(t.amount>0) || !(n.amount<0) || n.date!==t.date) return;
+      const onceki = k.transactions.slice(0,i).map(x=>({ date:x.date, amount:x.amount }));
+      if(Math.abs(calculateKmhInterest(onceki, t.date, rate).total - t.amount) <= 1) t.cap = true;
+    });
+  });
+  // Faturanın takip edildiği ilk ay: ödenmemiş geçmiş aylar buradan itibaren uyarılır (eski kayıtta ilk işlem ayı ya da bu ay).
+  (s.bills||[]).forEach(b=>{
+    if(!b.startYm) b.startYm = Object.keys((s.billOverrides||{})[b.id]||{}).concat(monthKey(new Date())).sort()[0];
   });
   return s;
 }
@@ -1376,7 +1430,7 @@ function cmpYM(a,b){ return a===b?0:(a<b?-1:1); }
 function currentYm(){ return monthKey(new Date()); }
 function periodStatus(paid, ym, dueDay){
   if(paid) return 'odendi';
-  const dueDate = new Date(...ym.split('-').map((v,idx)=>idx===1?Number(v)-1:Number(v)), dueDay||1);
+  const dueDate = dueDateOf(ym, dueDay);
   return dueDate < new Date(new Date().setHours(0,0,0,0)) ? 'gecikti' : 'bekliyor';
 }
 function loanInstallments(loan){
@@ -1441,7 +1495,7 @@ function debtDisplay(d){
   if(d.debtType==='Altin'){
     const label = GOLD_LABELS[d.unit]||d.unit;
     const isBilezik = GOLD_BILEZIK_UNITS.indexOf(d.unit)!==-1;
-    return d.amount+' '+(isBilezik ? 'gram ' : 'adet ')+label;
+    return d.amount.toLocaleString('tr-TR')+' '+(isBilezik ? 'gram ' : 'adet ')+label;
   }
   if(d.debtType==='USD') return d.amount.toLocaleString('tr-TR')+' USD';
   if(d.debtType==='EUR') return d.amount.toLocaleString('tr-TR')+' EUR';
@@ -1479,27 +1533,30 @@ function monthlyRows(ym){
   const rows = [];
   state.loans.forEach(l=>{
     const inst = loanInstallmentForMonth(l, ym);
-    if(inst) rows.push({ kind:'loan', refId:l.id, key:inst.key, day:l.dueDay||1, name:l.name, cat:'kredi',
+    if(inst) rows.push({ kind:'loan', refId:l.id, key:inst.key, day:clampDay(ym, l.dueDay), name:l.name, cat:'kredi',
       amount:inst.amount, status:inst.status });
   });
   state.bills.forEach(b=>{
     if(b.autoPay) return;
     const r = billRecord(b, ym);
-    rows.push({ kind:'bill', refId:b.id, key:b.id+'#'+ym, day:b.dueDay||1, name:b.name, cat:'fatura',
+    rows.push({ kind:'bill', refId:b.id, key:b.id+'#'+ym, day:clampDay(ym, b.dueDay), name:b.name, cat:'fatura',
       amount:r.amount, status:r.status, isEstimate:r.isEstimate });
   });
   state.cards.forEach(c=>{
     const st = cardStatement(c.id, ym);
-    if(st) rows.push({ kind:'card', refId:c.id, key:st.id, day:c.dueDay||1, name:bankByCode(c.bankCode).name+' Kartı', cat:'kart',
-      amount:st.amount, status:st.status });
+    if(st) rows.push({ kind:'card', refId:c.id, key:st.id, day:clampDay(ym, c.dueDay), name:bankByCode(c.bankCode).name+' Kartı', cat:'kart',
+      amount:st.amount, status:periodStatus(st.status==='odendi', ym, c.dueDay) });
   });
   state.manualPayments.filter(p=>p.ym===ym).forEach(p=>{
     rows.push({ kind:'manual', refId:p.id, key:p.id, day:new Date(p.date).getDate(), name:p.description, cat:p.category||'elden',
       amount:p.amount, status:p.status });
   });
+  // Elden borç yalnız vadesinin ayında görünür; vadesi geçmiş ya da tarihsiz borç içinde bulunulan ayda sayılır.
   state.debts.filter(d=>!d.paid && d.direction==='borcum').forEach(d=>{
-    rows.push({ kind:'debt', refId:d.id, key:d.id, day:d.date?new Date(d.date).getDate():1, name:d.person, cat:'elden',
-      amount:debtTL(d), status:'bekliyor' });
+    const dueYm = (d.date||'').slice(0,7);
+    if(dueYm!==ym && !(ym===currentYm() && dueYm<ym)) return;
+    rows.push({ kind:'debt', refId:d.id, key:d.id, day:d.date?new Date(d.date+'T00:00:00').getDate():1, name:d.person, cat:'elden',
+      amount:debtTL(d), status:(d.date && d.date<todayStr()) ? 'gecikti' : 'bekliyor' });
   });
   state.kmhAccounts.forEach(k=>{
     // Aylık Borç'a KMH'nin yalnızca bu dönem ödenmesi planlanan tutarı (Ödenecek Borç) dahil
@@ -1511,8 +1568,12 @@ function monthlyRows(ym){
     // o anki planlanan ödeme yanlışlıkla her ayda görünüyordu.
     const amt = k.plannedPayment||0;
     if(amt>0 && ym===currentYm()){
-      rows.push({ kind:'kmh', refId:k.id, key:k.id+'#'+ym, day:k.dueDay||1, name:bankByCode(k.bankCode).name+' KMH', cat:'kmh',
+      rows.push({ kind:'kmh', refId:k.id, key:k.id+'#'+ym, day:clampDay(ym, k.dueDay), name:bankByCode(k.bankCode).name+' KMH', cat:'kmh',
         amount:amt, status: periodStatus(false, ym, k.dueDay) });
+    } else if(k.lastPaid && k.lastPaid.ym===ym){
+      // Ödenen tutar ay içinde "Ödendi" olarak görünür (Aylık Borç'a eklenmez), dokununca geri alınır.
+      rows.push({ kind:'kmh', refId:k.id, key:k.id+'#'+ym, day:clampDay(ym, k.dueDay), name:bankByCode(k.bankCode).name+' KMH', cat:'kmh',
+        amount:k.lastPaid.planned, status:'odendi' });
     }
   });
   rows.sort((a,b)=>a.day-b.day);
@@ -1553,9 +1614,11 @@ function getNotifications(){
   const overdue=[], dueToday=[], soon=[];
   const dismissed = state.dismissedNotifs||[];
   const daysAhead = (state.notifDaysAhead!=null) ? state.notifDaysAhead : 5;
-  function bucket(key, title, subtitle, amount, dueDate, avatar){
-    if(dismissed.includes(key)) return;
+  // Yaklaşan, bugün ve geciken uyarıları ayrı ayrı kapatılır: "yaklaşan"ı kaldırmak gecikme uyarısını susturmaz.
+  function bucket(baseKey, title, subtitle, amount, dueDate, avatar){
     const days = Math.round((dueDate-today)/86400000);
+    const key = baseKey + (days<0 ? '-gecikti' : (days===0 ? '-bugun' : ''));
+    if(dismissed.includes(key)) return;
     const item = { key, name:title, title, subtitle, amount, days, dueDate, avatar };
     if(days<0) overdue.push(item);
     else if(days===0) dueToday.push(item);
@@ -1565,8 +1628,7 @@ function getNotifications(){
     const insts = loanInstallments(l);
     const next = insts.find(i=>i.status!=='odendi');
     if(next){
-      const [y,m] = next.ym.split('-').map(Number);
-      bucket('loan-'+next.key, l.name+' Taksiti', bankByCode(l.bankCode).name, next.amount, new Date(y, m-1, l.dueDay||1), { kind:'bank', bankCode:l.bankCode });
+      bucket('loan-'+next.key, l.name+' Taksiti', bankByCode(l.bankCode).name, next.amount, dueDateOf(next.ym, l.dueDay), { kind:'bank', bankCode:l.bankCode });
     }
   });
   // ÖNEMLİ: bildirimler HER ZAMAN gerçek bugünün ayına (currentYm()) göre hesaplanmalı —
@@ -1574,19 +1636,20 @@ function getNotifications(){
   // saklandığından, o değeri burada kullanmak kullanıcı başka bir aya bakıp uygulamayı öyle
   // kapattığında zilin/Giriş ekranının YANLIŞ ayın verilerini göstermesine yol açardı.
   const ym = currentYm();
+  // Ödenmemiş kart ekstresi ve fatura, ay değişse de ödenene (ya da uyarı kaldırılana) kadar gecikmiş görünür.
   state.cards.forEach(c=>{
-    const st = cardStatement(c.id, ym);
-    if(st && st.status!=='odendi'){
-      const [y,m] = ym.split('-').map(Number);
-      bucket('card-'+st.id, 'Kredi Kartı Ödemesi', bankByCode(c.bankCode).name, st.amount, new Date(y, m-1, c.dueDay||1), { kind:'bank', bankCode:c.bankCode });
-    }
+    state.cardStatements.filter(st=>st.cardId===c.id && st.status!=='odendi' && (st.ym===ym || (st.ym<ym && st.amount>0))).forEach(st=>{
+      bucket('card-'+st.id, 'Kredi Kartı Ödemesi', bankByCode(c.bankCode).name, st.amount, dueDateOf(st.ym, c.dueDay), { kind:'bank', bankCode:c.bankCode });
+    });
   });
   state.bills.forEach(b=>{
     if(b.autoPay) return;
-    const r = billRecord(b, ym);
-    if(r.status!=='odendi'){
-      const [y,m] = ym.split('-').map(Number);
-      bucket('bill-'+b.id+'-'+ym, b.name, b.category, r.amount, new Date(y, m-1, b.dueDay||1), { kind:'kurum', category:b.category });
+    for(let i=12;i>=0;i--){
+      const bym = addMonths(ym, -i);
+      if(i>0 && bym < (b.startYm||ym)) continue;
+      const r = billRecord(b, bym);
+      if(r.status==='odendi' || (i>0 && !(r.amount>0))) continue;
+      bucket('bill-'+b.id+'-'+bym, b.name, b.category, r.amount, dueDateOf(bym, b.dueDay), { kind:'kurum', category:b.category });
     }
   });
   // KMH: bu dönem ödenmesi planlanan (plannedPayment>0) bir tutar varsa, son ödeme günü
@@ -1595,8 +1658,7 @@ function getNotifications(){
   state.kmhAccounts.forEach(k=>{
     const planned = k.plannedPayment||0;
     if(planned>0){
-      const [y,m] = ym.split('-').map(Number);
-      bucket('kmh-'+k.id+'-'+ym, bankByCode(k.bankCode).name+' KMH', 'Ödenecek Borç', planned, new Date(y, m-1, k.dueDay||1), { kind:'bank', bankCode:k.bankCode });
+      bucket('kmh-'+k.id+'-'+ym, bankByCode(k.bankCode).name+' KMH', 'Ödenecek Borç', planned, dueDateOf(ym, k.dueDay), { kind:'bank', bankCode:k.bankCode });
     }
   });
   // Elden borçlar: vadesi olan ve henüz ödenmemiş "borcum" yönündeki kayıtlar da artık
@@ -1872,6 +1934,7 @@ function render(){
     const rf = document.getElementById('restoreFileInput');
     if(rf) rf.addEventListener('change', ()=>{ const file = rf.files && rf.files[0]; if(file) importBackupFile(file); rf.value=''; });
   }
+  initNumberInputs($content);
   if($content.querySelector('.wheel-col')) initWheelPickers($content);
   initLongPress($content);
   initMarquees($content);
@@ -1996,7 +2059,7 @@ function renderMarketSection(){
 // ---------- LOANS ----------
 function formatDMY(ym, day){
   const [y,m] = ym.split('-');
-  return String(day).padStart(2,'0')+'.'+m+'.'+y;
+  return String(clampDay(ym, day)).padStart(2,'0')+'.'+m+'.'+y;
 }
 function renderLoans(){
   $fab.style.display='none';
@@ -2083,11 +2146,11 @@ function renderLoanAdd(){
       <div class="choice-row" id="loanTypeChoice">${LOAN_TYPES.map((tp,i)=>`<button data-val="${tp}" data-action="pick-choice" class="${i===0?'active':''}">${tp}</button>`).join('')}</div>
     </div>
     <div class="field-row">
-      <div class="field icon-field"><label>Aylık Taksit (TL)</label><span class="fi">₺</span><input id="f_amount" type="text" inputmode="numeric" class="tl-input" placeholder="0"></div>
+      <div class="field icon-field"><label>Aylık Taksit (TL)</label><span class="fi">₺</span><input id="f_amount" type="text" inputmode="decimal" class="tl-input" placeholder="0"></div>
       <div class="field icon-field"><label>Vade (Ay)</label><span class="fi">📅</span><input id="f_count" type="number" placeholder="Örn: 60"></div>
     </div>
     <div class="field-row">
-      <div class="field icon-field"><label>Faiz Oranı (opsiyonel)</label><span class="fi">%</span><input id="f_infoRate" type="text" inputmode="decimal" class="tl-input" placeholder="Örn: 3,5"></div>
+      <div class="field icon-field"><label>Faiz Oranı (opsiyonel)</label><span class="fi">%</span><input id="f_infoRate" type="text" inputmode="decimal" class="rate-input" placeholder="Örn: 3,5"></div>
       <div class="field icon-field"><label>Kredi Adı (opsiyonel)</label><span class="fi">A</span><input id="f_name" autocomplete="off" autocapitalize="words" spellcheck="false" placeholder="Örn: İhtiyaç Kredisi"></div>
     </div>
     <div class="field wheel-field left"><span class="wheel-note">İlk Taksit Tarihi</span>${loanDateWheel('loanDateWheel', monthKey(new Date()), new Date().getDate())}</div>
@@ -2216,11 +2279,11 @@ function renderCardAdd(){
     <div class="field">${bankChipRow('cardBankChoice')}</div>
     <div class="section-title">2. Kart Bilgileri</div>
     <div class="field-row">
-      <div class="field icon-field"><label>Kredi Kartı Limiti (TL)</label><span class="fi">₺</span><input id="f_limit" type="text" inputmode="numeric" class="tl-input" placeholder="0"></div>
-      <div class="field icon-field"><label>Güncel Borç (TL)</label><span class="fi">₺</span><input id="f_totalDebt" type="text" inputmode="numeric" class="tl-input" placeholder="0"></div>
+      <div class="field icon-field"><label>Kredi Kartı Limiti (TL)</label><span class="fi">₺</span><input id="f_limit" type="text" inputmode="decimal" class="tl-input" placeholder="0"></div>
+      <div class="field icon-field"><label>Güncel Borç (TL)</label><span class="fi">₺</span><input id="f_totalDebt" type="text" inputmode="decimal" class="tl-input" placeholder="0"></div>
     </div>
     <div class="field-row">
-      <div class="field icon-field"><label>Bu Ay Ödenecek (TL)</label><span class="fi">₺</span><input id="f_amount" type="text" inputmode="numeric" class="tl-input" placeholder="0"></div>
+      <div class="field icon-field"><label>Bu Ay Ödenecek (TL)</label><span class="fi">₺</span><input id="f_amount" type="text" inputmode="decimal" class="tl-input" placeholder="0"></div>
       <div class="field icon-field"><label>Kart Adı (opsiyonel)</label><span class="fi">A</span><input id="f_name" autocomplete="off" autocapitalize="words" spellcheck="false" placeholder="Örn: Alışveriş Kartım"></div>
     </div>
     <div class="field wheel-field left"><span class="wheel-note">Son ödeme tarihi her ayın</span>${dayWheel('cardDayChoice')}</div>
@@ -2317,8 +2380,8 @@ function renderKmhAdd(){
     <div class="field">${bankChipRow('kmhBankChoice')}</div>
     <div class="section-title">2. KMH Bilgileri</div>
     <div class="field-row">
-      <div class="field icon-field"><label>KMH Limiti (TL)</label><span class="fi">₺</span><input id="f_limit" type="text" inputmode="numeric" class="tl-input" placeholder="0"></div>
-      <div class="field icon-field"><label>Güncel Toplam Borç (TL)</label><span class="fi">₺</span><input id="f_totalDebt" type="text" inputmode="numeric" class="tl-input" placeholder="0"></div>
+      <div class="field icon-field"><label>KMH Limiti (TL)</label><span class="fi">₺</span><input id="f_limit" type="text" inputmode="decimal" class="tl-input" placeholder="0"></div>
+      <div class="field icon-field"><label>Güncel Toplam Borç (TL)</label><span class="fi">₺</span><input id="f_totalDebt" type="text" inputmode="decimal" class="tl-input" placeholder="0"></div>
     </div>
     <div class="field wheel-field left"><span class="wheel-note">Son ödeme tarihi her ayın</span>${dayWheel('kmhDayChoice')}</div>
     </div>
@@ -2349,7 +2412,7 @@ function renderBillAdd(){
     <div class="field">${kurumChipRow('billKurumChoice', pool)}</div>
     <div class="section-title">2. ${kind==='bill'?'Fatura':'Abonelik'} Bilgileri</div>
     <div class="field-row">
-      <div class="field icon-field"><label>Tutar (TL)</label><span class="fi">₺</span><input id="f_amount" type="text" inputmode="numeric" class="tl-input" placeholder="0"></div>
+      <div class="field icon-field"><label>Tutar (TL)</label><span class="fi">₺</span><input id="f_amount" type="text" inputmode="decimal" class="tl-input" placeholder="0"></div>
       <div class="field icon-field"><label>Ad (opsiyonel)</label><span class="fi">A</span><input id="f_name" autocomplete="off" autocapitalize="words" spellcheck="false" placeholder="Örn: ${esc(pool[0].name)}"></div>
     </div>
     <div class="field-row">
@@ -2472,7 +2535,7 @@ function renderDebts(){
   const totalBorc = state.debts.filter(d=>!d.paid && d.direction==='borcum').reduce((s,d)=>s+debtTL(d),0);
   const totalAlacak = state.debts.filter(d=>!d.paid && d.direction==='alacak').reduce((s,d)=>s+debtTL(d),0);
   const ym = currentYm();
-  const buAyOdenecek = state.debts.filter(d=>!d.paid && d.direction==='borcum' && (d.date||'').slice(0,7)===ym).reduce((s,d)=>s+debtTL(d),0);
+  const buAyOdenecek = state.debts.filter(d=>!d.paid && d.direction==='borcum' && (d.date||'').slice(0,7)<=ym).reduce((s,d)=>s+debtTL(d),0);
   const net = totalAlacak - totalBorc;
 
   const filter = ui.debtFilter || 'borcum';
@@ -2545,7 +2608,7 @@ function renderDebtAdd(){
     <div id="debtTypeExtra"></div>
     <div class="section-title">3. Tutar ve Açıklama</div>
     <div class="field-row">
-      <div class="field icon-field"><label>Miktar</label><span class="fi">#</span><input id="f_amount" type="text" inputmode="numeric" class="tl-input" placeholder="0"></div>
+      <div class="field icon-field"><label>Miktar</label><span class="fi">#</span><input id="f_amount" type="text" inputmode="decimal" class="tl-input" placeholder="0"></div>
       <div class="field icon-field"><label>Açıklama (opsiyonel)</label><span class="fi">A</span><input id="f_note" autocomplete="off" spellcheck="false" placeholder="Örn: Acil ihtiyaç için"></div>
     </div>
     <div class="section-title">4. Tarih</div>
@@ -2951,8 +3014,7 @@ function mailCandidateReject(id){
 }
 // "05 Eylül 2026" gibi tam (gün-ay-yıl) tarih — sadece ay/yıl değil, tam ödeme günü net görünsün diye.
 function formatFullDateTR(ym, day){
-  const [y,m]=ym.split('-').map(Number);
-  const d=new Date(y, m-1, day||1);
+  const d=dueDateOf(ym, day);
   return d.toLocaleDateString('tr-TR',{day:'2-digit',month:'long',year:'numeric'});
 }
 // Aynı bankadan birden fazla kredi/kart/KMH varsa "BANKA 1 / BANKA 2" şeklinde numaralandırılmış
@@ -3018,8 +3080,8 @@ const EXCEL_MONTH_PALETTE = [
 const THIN_BORDER = { style:'thin', color:{argb:'FFD9D9D9'} };
 function xlBorderAll(cell){ cell.border = { top:THIN_BORDER, bottom:THIN_BORDER, left:THIN_BORDER, right:THIN_BORDER }; }
 
-// Excel'e özel: elden borçları, uygulamanın canlı ekranlarında kullanılan (ödenmemiş olanları HER
-// ayda tekrar tekrar gösteren, ödenince tamamen kaldıran) mantık yerine, kendi tarihine ait TEK bir
+// Excel'e özel: elden borçları, uygulamanın canlı ekranlarında kullanılan (ödenmemiş olanları vade
+// ayında gösteren, ödenince tamamen kaldıran) mantık yerine, kendi tarihine ait TEK bir
 // satır olarak ve ödenmiş olsa bile gösterir — geçmişe dönük kayıt Excel'den kaybolmasın diye.
 function excelDebtRowsForMonth(ym){
   return state.debts.filter(d=>d.direction==='borcum' && d.date && monthKey(new Date(d.date))===ym)
@@ -3842,7 +3904,7 @@ function openModal(kind, id){
   $modalSheet.classList.toggle('sheet-compact', kind==='itemActions');
   $modalSheet.classList.toggle('sheet-full', ['addLoan','editLoan','addCard','cardStatement','addKmh','kmhSettings'].includes(kind));
   if($modalSheet.querySelector('.wheel-col')) initWheelPickers($modalSheet);
-  $modalSheet.querySelectorAll('.tl-input').forEach(formatTLInputLive);
+  initNumberInputs($modalSheet);
   if($modalSheet.querySelector('.notif-wrap')) initSwipeDelete($modalSheet);
 }
 function closeModal(){ $modalBackdrop.classList.remove('open'); $modalSheet.innerHTML=''; }
@@ -3882,11 +3944,11 @@ const modalTemplates = {
       <div class="choice-row" id="loanTypeChoice">${LOAN_TYPES.map((tp,i)=>`<button data-val="${tp}" data-action="pick-choice" class="${i===0?'active':''}">${tp}</button>`).join('')}</div>
     </div>
     <div class="field-row">
-      <div class="field icon-field"><label>Aylık Taksit (TL)</label><span class="fi">₺</span><input id="f_amount" type="text" inputmode="numeric" class="tl-input" placeholder="0"></div>
+      <div class="field icon-field"><label>Aylık Taksit (TL)</label><span class="fi">₺</span><input id="f_amount" type="text" inputmode="decimal" class="tl-input" placeholder="0"></div>
       <div class="field icon-field"><label>Vade (Ay)</label><span class="fi">📅</span><input id="f_count" type="number" placeholder="Örn: 60"></div>
     </div>
     <div class="field-row">
-      <div class="field icon-field"><label>Faiz Oranı (opsiyonel)</label><span class="fi">%</span><input id="f_infoRate" type="text" inputmode="decimal" class="tl-input" placeholder="Örn: 3,5"></div>
+      <div class="field icon-field"><label>Faiz Oranı (opsiyonel)</label><span class="fi">%</span><input id="f_infoRate" type="text" inputmode="decimal" class="rate-input" placeholder="Örn: 3,5"></div>
       <div class="field icon-field"><label>Kredi Adı (opsiyonel)</label><span class="fi">A</span><input id="f_name" autocomplete="off" autocapitalize="words" spellcheck="false" placeholder="Örn: İhtiyaç Kredisi"></div>
     </div>
     <div class="field wheel-field left"><span class="wheel-note">İlk Taksit Tarihi</span>${loanDateWheel('loanDateWheel', monthKey(new Date()), new Date().getDate())}</div>
@@ -3913,12 +3975,12 @@ const modalTemplates = {
       <div class="choice-row" id="loanTypeChoice">${LOAN_TYPES.map((tp)=>`<button data-val="${tp}" data-action="pick-choice" class="${tp===l.loanType?'active':''}">${tp}</button>`).join('')}</div>
     </div>
     <div class="field-row aligned-row">
-      <div class="field icon-field"><label>Aylık Taksit (TL)</label><span class="fi">₺</span><input id="f_amount" type="text" inputmode="numeric" class="tl-input" value="${l.amount.toLocaleString('tr-TR')}" placeholder="0"></div>
+      <div class="field icon-field"><label>Aylık Taksit (TL)</label><span class="fi">₺</span><input id="f_amount" type="text" inputmode="decimal" class="tl-input" value="${l.amount.toLocaleString('tr-TR',{maximumFractionDigits:2})}" placeholder="0"></div>
       <div class="field icon-field"><label>Vade (Ay)</label><span class="fi">📅</span><input id="f_count" type="number" value="${l.count}" placeholder="Örn: 60"></div>
       <div class="field"><label>Kalan Taksit</label><input id="f_remaining" type="number" value="${loanInstallments(l).filter(i=>i.status!=='odendi').length}" placeholder="Örn: 48"></div>
     </div>
     <div class="field-row">
-      <div class="field icon-field"><label>Faiz Oranı (opsiyonel)</label><span class="fi">%</span><input id="f_infoRate" type="text" inputmode="decimal" class="tl-input" value="${l.infoInterestRate!=null ? String(l.infoInterestRate).replace('.',',') : ''}" placeholder="Örn: 3,5"></div>
+      <div class="field icon-field"><label>Faiz Oranı (opsiyonel)</label><span class="fi">%</span><input id="f_infoRate" type="text" inputmode="decimal" class="rate-input" value="${l.infoInterestRate!=null ? String(l.infoInterestRate).replace('.',',') : ''}" placeholder="Örn: 3,5"></div>
       <div class="field icon-field"><label>Kredi Adı (opsiyonel)</label><span class="fi">A</span><input id="f_name" autocomplete="off" autocapitalize="words" spellcheck="false" value="${esc(l.name)}" placeholder="Örn: İhtiyaç Kredisi"></div>
     </div>
     <div class="field wheel-field left"><span class="wheel-note">İlk Taksit Tarihi</span>${loanDateWheel('loanDateWheel', l.startMonth, l.dueDay)}</div>
@@ -3941,11 +4003,11 @@ const modalTemplates = {
     <div class="field">${bankChipRow('cardBankChoice')}</div>
     <div class="section-title">2. Kart Bilgileri</div>
     <div class="field-row">
-      <div class="field icon-field"><label>Kredi Kartı Limiti (TL)</label><span class="fi">₺</span><input id="f_limit" type="text" inputmode="numeric" class="tl-input" placeholder="0"></div>
-      <div class="field icon-field"><label>Güncel Borç (TL)</label><span class="fi">₺</span><input id="f_totalDebt" type="text" inputmode="numeric" class="tl-input" placeholder="0"></div>
+      <div class="field icon-field"><label>Kredi Kartı Limiti (TL)</label><span class="fi">₺</span><input id="f_limit" type="text" inputmode="decimal" class="tl-input" placeholder="0"></div>
+      <div class="field icon-field"><label>Güncel Borç (TL)</label><span class="fi">₺</span><input id="f_totalDebt" type="text" inputmode="decimal" class="tl-input" placeholder="0"></div>
     </div>
     <div class="field-row">
-      <div class="field icon-field"><label>Bu Ay Ödenecek (TL)</label><span class="fi">₺</span><input id="f_amount" type="text" inputmode="numeric" class="tl-input" placeholder="0"></div>
+      <div class="field icon-field"><label>Bu Ay Ödenecek (TL)</label><span class="fi">₺</span><input id="f_amount" type="text" inputmode="decimal" class="tl-input" placeholder="0"></div>
       <div class="field icon-field"><label>Kart Adı (opsiyonel)</label><span class="fi">A</span><input id="f_name" autocomplete="off" autocapitalize="words" spellcheck="false" placeholder="Örn: Alışveriş Kartım"></div>
     </div>
     <div class="field wheel-field left"><span class="wheel-note">Son ödeme tarihi her ayın</span>${dayWheel('cardDayChoice')}</div>
@@ -3970,11 +4032,11 @@ const modalTemplates = {
     <div class="page-fields-block">
     <div class="section-title">Kart Bilgileri</div>
     <div class="field-row">
-      <div class="field icon-field"><label>Kredi Kartı Limiti (TL)</label><span class="fi">₺</span><input id="f_limit" type="text" inputmode="numeric" class="tl-input" value="${c.limit?c.limit.toLocaleString('tr-TR'):''}" placeholder="0"></div>
-      <div class="field icon-field"><label>Güncel Borç (TL)</label><span class="fi">₺</span><input id="f_totalDebt" type="text" inputmode="numeric" class="tl-input" value="${c.totalDebt?c.totalDebt.toLocaleString('tr-TR'):''}" placeholder="0"></div>
+      <div class="field icon-field"><label>Kredi Kartı Limiti (TL)</label><span class="fi">₺</span><input id="f_limit" type="text" inputmode="decimal" class="tl-input" value="${c.limit?c.limit.toLocaleString('tr-TR',{maximumFractionDigits:2}):''}" placeholder="0"></div>
+      <div class="field icon-field"><label>Güncel Borç (TL)</label><span class="fi">₺</span><input id="f_totalDebt" type="text" inputmode="decimal" class="tl-input" value="${c.totalDebt?c.totalDebt.toLocaleString('tr-TR',{maximumFractionDigits:2}):''}" placeholder="0"></div>
     </div>
     <div class="field-row">
-      <div class="field icon-field"><label>Bu Ay Ödenecek (TL)</label><span class="fi">₺</span><input id="f_amount" type="text" inputmode="numeric" class="tl-input" value="${st?st.amount.toLocaleString('tr-TR'):''}" placeholder="0"></div>
+      <div class="field icon-field"><label>Bu Ay Ödenecek (TL)</label><span class="fi">₺</span><input id="f_amount" type="text" inputmode="decimal" class="tl-input" value="${st?st.amount.toLocaleString('tr-TR',{maximumFractionDigits:2}):''}" placeholder="0"></div>
       <div class="field icon-field"><label>Kart Adı (opsiyonel)</label><span class="fi">A</span><input id="f_name" autocomplete="off" autocapitalize="words" spellcheck="false" value="${esc(c.name||'')}" placeholder="Örn: Alışveriş Kartım"></div>
     </div>
     <div class="toggle-row"><span>Bu ay ödendi olarak işaretle</span><div class="switch ${st&&st.status==='odendi'?'on':''}" id="f_paid" data-action="toggle-switch"><div class="knob"></div></div></div>
@@ -4004,8 +4066,8 @@ const modalTemplates = {
     <div class="field">${bankChipRow('kmhBankChoice')}</div>
     <div class="section-title">2. KMH Bilgileri</div>
     <div class="field-row">
-      <div class="field icon-field"><label>KMH Limiti (TL)</label><span class="fi">₺</span><input id="f_limit" type="text" inputmode="numeric" class="tl-input" placeholder="0"></div>
-      <div class="field icon-field"><label>Güncel Toplam Borç (TL)</label><span class="fi">₺</span><input id="f_totalDebt" type="text" inputmode="numeric" class="tl-input" placeholder="0"></div>
+      <div class="field icon-field"><label>KMH Limiti (TL)</label><span class="fi">₺</span><input id="f_limit" type="text" inputmode="decimal" class="tl-input" placeholder="0"></div>
+      <div class="field icon-field"><label>Güncel Toplam Borç (TL)</label><span class="fi">₺</span><input id="f_totalDebt" type="text" inputmode="decimal" class="tl-input" placeholder="0"></div>
     </div>
     <div class="field wheel-field left"><span class="wheel-note">Son ödeme tarihi her ayın</span>${dayWheel('kmhDayChoice')}</div>
     </div>
@@ -4031,12 +4093,12 @@ const modalTemplates = {
     <div class="page-fields-block">
     <div class="section-title">KMH Bilgileri</div>
     <div class="field-row">
-      <div class="field icon-field"><label>KMH Limiti (TL)</label><span class="fi">₺</span><input id="f_limit" type="text" inputmode="numeric" class="tl-input" value="${k.limit?k.limit.toLocaleString('tr-TR'):''}" placeholder="0"></div>
-      <div class="field icon-field"><label>Toplam Borç (TL)</label><span class="fi">₺</span><input id="f_totalDebt" type="text" inputmode="numeric" class="tl-input" value="${debt?debt.toLocaleString('tr-TR'):''}" placeholder="0"></div>
+      <div class="field icon-field"><label>KMH Limiti (TL)</label><span class="fi">₺</span><input id="f_limit" type="text" inputmode="decimal" class="tl-input" value="${k.limit?k.limit.toLocaleString('tr-TR',{maximumFractionDigits:2}):''}" placeholder="0"></div>
+      <div class="field icon-field"><label>Toplam Borç (TL)</label><span class="fi">₺</span><input id="f_totalDebt" type="text" inputmode="decimal" class="tl-input" value="${debt?debt.toLocaleString('tr-TR',{maximumFractionDigits:2}):''}" placeholder="0"></div>
     </div>
     <div class="field-row">
-      <div class="field icon-field"><label>Ödenecek Borç (TL)</label><span class="fi">₺</span><input id="f_planned" type="text" inputmode="numeric" class="tl-input" value="${planned?planned.toLocaleString('tr-TR'):''}" placeholder="0"></div>
-      <div class="field icon-field"><label>Faiz Oranı (opsiyonel)</label><span class="fi">%</span><input id="f_kmhRate" type="text" inputmode="decimal" class="tl-input" value="${k.customMonthlyRate!=null ? (k.customMonthlyRate*100).toLocaleString('tr-TR') : ''}" placeholder="~%${(bankRate*100).toLocaleString('tr-TR',{maximumFractionDigits:2})}"></div>
+      <div class="field icon-field"><label>Ödenecek Borç (TL)</label><span class="fi">₺</span><input id="f_planned" type="text" inputmode="decimal" class="tl-input" value="${planned?planned.toLocaleString('tr-TR',{maximumFractionDigits:2}):''}" placeholder="0"></div>
+      <div class="field icon-field"><label>Faiz Oranı (opsiyonel)</label><span class="fi">%</span><input id="f_kmhRate" type="text" inputmode="decimal" class="rate-input" value="${k.customMonthlyRate!=null ? (k.customMonthlyRate*100).toLocaleString('tr-TR') : ''}" placeholder="~%${(bankRate*100).toLocaleString('tr-TR',{maximumFractionDigits:2})}"></div>
     </div>
     <p style="font-size:10.5px;color:var(--ink-soft);margin:-4px 0 8px;">Ödenecek borç, bu dönem ayırdığınız tutardır — toplamın tamamı olmak zorunda değil. Faiz oranı boş bırakılırsa bankanın yaklaşık oranı kullanılır.</p>
     <div class="field wheel-field left"><span class="wheel-note">Son ödeme tarihi her ayın</span>${dayWheel('kmhDayChoice', k.dueDay)}</div>
@@ -4060,7 +4122,7 @@ const modalTemplates = {
     ${r.isEstimate ? `<p style="font-size:12px;color:var(--ink-soft);margin:-8px 0 12px;">Gösterilen tutar ${r.estimateType} bir tahmindir — gerçek tutarı öğrendiğinde güncelle.</p>` : ''}
     ${(()=>{ const lf = calculateBillLateFee(b, state.selectedMonth); return lf.days>0 ? `<p style="font-size:12px;color:var(--debt);margin:-8px 0 12px;">⚠ ${lf.days} gündür gecikti — tahmini gecikme bedeli ≈ ${formatTL(lf.amount)} (kurumunuzun gerçek gecikme zammı farklı olabilir, bilgi amaçlıdır).</p>` : ''; })()}
     <div class="amount-fixed-row">
-      <div class="field"><label>Bu Ayki Gerçek Tutar (TL)</label><input id="f_amount" type="text" inputmode="numeric" class="tl-input" value="${r.amount?r.amount.toLocaleString('tr-TR'):''}" placeholder="0"></div>
+      <div class="field"><label>Bu Ayki Gerçek Tutar (TL)</label><input id="f_amount" type="text" inputmode="decimal" class="tl-input" value="${r.amount?r.amount.toLocaleString('tr-TR',{maximumFractionDigits:2}):''}" placeholder="0"></div>
       <div class="fixed-toggle-mini"><span>Sabit</span><div class="switch ${b.isFixed?'on':''}" id="f_isFixed" data-action="toggle-switch"><div class="knob"></div></div></div>
     </div>
     <div class="toggle-row"><span>Ödendi olarak işaretle</span><div class="switch ${r.status==='odendi'?'on':''}" id="f_paid" data-action="toggle-switch"><div class="knob"></div></div></div>
@@ -4084,7 +4146,7 @@ const modalTemplates = {
   addManualPayment(){ return `
     <h3>Bu Aya Özel Ödeme Ekle</h3>
     <div class="field"><label>Açıklama</label><input id="f_desc" placeholder="Örn: Arkadaşa ödeme"></div>
-    <div class="field"><label>Tutar (TL)</label><input id="f_amount" type="text" inputmode="numeric" class="tl-input" placeholder="0"></div>
+    <div class="field"><label>Tutar (TL)</label><input id="f_amount" type="text" inputmode="decimal" class="tl-input" placeholder="0"></div>
     <div class="field"><label>Tarih</label>${fullDateWheel('paymentDateWheel', state.selectedMonth===monthKey(new Date()) ? null : state.selectedMonth+'-01')}</div>
     <div class="field"><label>Kategori</label>
       <div class="choice-row" id="manualPayCatChoice">
@@ -4102,7 +4164,7 @@ const modalTemplates = {
     return `
     <h3>Ödemeyi Düzenle</h3>
     <div class="field"><label>Açıklama</label><input id="f_desc" value="${esc(p.description)}" placeholder="Örn: Arkadaşa ödeme"></div>
-    <div class="field"><label>Tutar (TL)</label><input id="f_amount" type="text" inputmode="numeric" class="tl-input" value="${p.amount.toLocaleString('tr-TR')}" placeholder="0"></div>
+    <div class="field"><label>Tutar (TL)</label><input id="f_amount" type="text" inputmode="decimal" class="tl-input" value="${p.amount.toLocaleString('tr-TR',{maximumFractionDigits:2})}" placeholder="0"></div>
     <div class="field"><label>Tarih</label>${fullDateWheel('paymentDateWheel', p.date)}</div>
     <div class="field"><label>Kategori</label>
       <div class="choice-row" id="manualPayCatChoice">
@@ -4288,14 +4350,8 @@ document.body.addEventListener('click', function(e){
     if(!st){
       st = { id:uid(), cardId:id, ym:state.selectedMonth, amount:0, status:'odendi' };
       state.cardStatements.push(st);
-      card.totalDebt = Math.max(0, (card.totalDebt||0) - st.amount);
-    } else if(st.status==='odendi'){
-      st.status = 'bekliyor';
-      card.totalDebt = (card.totalDebt||0) + st.amount;
-    } else {
-      st.status = 'odendi';
-      card.totalDebt = Math.max(0, (card.totalDebt||0) - st.amount);
-    }
+    } else if(st.status==='odendi'){ unpayCard(card, st); }
+    else { payCard(card, st); }
     save(); render(); return;
   }
 
@@ -4576,12 +4632,12 @@ document.body.addEventListener('click', function(e){
     const card = state.cards.find(c=>c.id===id);
     const existing = cardStatement(id, state.selectedMonth);
     const wasPaid = existing && existing.status==='odendi';
-    let newTotalDebt = totalDebt;
-    if(!wasPaid && paidOn){ newTotalDebt = Math.max(0, newTotalDebt - amount); }
-    else if(wasPaid && !paidOn){ newTotalDebt = newTotalDebt + (existing.amount||0); }
+    let newTotalDebt = totalDebt, paidDelta = wasPaid ? existing.paidDelta : null;
+    if(!wasPaid && paidOn){ paidDelta = Math.min(newTotalDebt, amount); newTotalDebt = round2(newTotalDebt - paidDelta); }
+    else if(wasPaid && !paidOn){ newTotalDebt = round2(newTotalDebt + (paidDelta!=null ? paidDelta : (existing.amount||0))); paidDelta = null; }
     if(card){ card.limit = limit; card.dueDay = day; card.totalDebt = newTotalDebt; card.name = name; }
-    if(existing){ existing.amount = amount; existing.status = paidOn?'odendi':'bekliyor'; }
-    else if(amount>0 || paidOn) state.cardStatements.push({ id:uid(), cardId:id, ym:state.selectedMonth, amount, status:paidOn?'odendi':'bekliyor' });
+    if(existing){ existing.amount = amount; existing.status = paidOn?'odendi':'bekliyor'; existing.paidDelta = paidDelta; }
+    else if(amount>0 || paidOn) state.cardStatements.push({ id:uid(), cardId:id, ym:state.selectedMonth, amount, status:paidOn?'odendi':'bekliyor', paidDelta });
     save(); closeModal(); render(); return;
   }
   if(action==='delete-card'){
@@ -4620,7 +4676,7 @@ document.body.addEventListener('click', function(e){
     const rateNum = rateRaw ? parseFloat(rateRaw) : NaN;
     const k = state.kmhAccounts.find(x=>x.id===id);
     if(k){
-      const delta = totalDebtInput - (k.debt||0);
+      const delta = round2(totalDebtInput - (k.debt||0));
       if(delta!==0){
         if(!k.transactions) k.transactions=[];
         k.transactions.push({ date: todayStr(), amount: delta });
@@ -4641,16 +4697,7 @@ document.body.addEventListener('click', function(e){
     const id=t.dataset.id;
     const k = state.kmhAccounts.find(x=>x.id===id);
     if(k){
-      const planned = k.plannedPayment||0;
-      if(planned>0){
-        if(!k.transactions) k.transactions=[];
-        const bankRate = k.customMonthlyRate!=null ? k.customMonthlyRate : kmhRateForBank(k.bankCode);
-        const accrued = calculateKmhInterest(k.transactions, todayStr(), bankRate).total;
-        if(accrued>0) k.transactions.push({ date: todayStr(), amount: accrued }); // birikmiş faiz anaparaya eklendi
-        k.transactions.push({ date: todayStr(), amount: -planned }); // ödeme
-        k.debt = Math.max(0, (k.debt||0) + accrued - planned);
-      }
-      k.plannedPayment = 0;
+      payKmh(k);
     }
     save(); closeModal(); render(); return;
   }
@@ -4672,7 +4719,7 @@ document.body.addEventListener('click', function(e){
     const name = nameInput || category;
     const isFixed = document.getElementById('f_isFixed') ? document.getElementById('f_isFixed').classList.contains('on') : false;
     const autoPay = document.getElementById('f_autoPay') ? document.getElementById('f_autoPay').classList.contains('on') : false;
-    state.bills.push({ id:uid(), kind, name, category, estimatedAmount:amount, dueDay:day, isFixed, autoPay });
+    state.bills.push({ id:uid(), kind, name, category, estimatedAmount:amount, dueDay:day, isFixed, autoPay, startYm:monthKey(new Date()) });
     // Son ödeme günü bu ay için bugünden önceyse (yalnızca gün seçildiği durumda, örn. bugün 22 iken
     // gün 15 seçildiyse), bu ayki kaydı otomatik ödenmiş kabul edilir.
     if(day < new Date().getDate()){
@@ -4780,8 +4827,10 @@ document.body.addEventListener('click', function(e){
     const catRow = document.getElementById('manualPayCatChoice');
     const category = catRow ? (catRow.dataset.value || catRow.querySelector('.active').dataset.val) : 'elden';
     if(!description||!amount){ alert('Açıklama ve tutar gerekli.'); return; }
-    state.manualPayments.push({ id:uid(), ym:state.selectedMonth, description, amount, date, category, status:'bekliyor' });
-    save(); closeModal(); render(); return;
+    state.manualPayments.push({ id:uid(), ym:date.slice(0,7), description, amount, date, category, status:'bekliyor' });
+    save(); closeModal(); render();
+    if(date.slice(0,7)!==state.selectedMonth) alert('Ödeme, tarihine göre '+monthLabel(date.slice(0,7))+' ayına eklendi.');
+    return;
   }
   if(action==='save-manual-payment-edit'){
     const id=t.dataset.id;
@@ -4792,7 +4841,7 @@ document.body.addEventListener('click', function(e){
     const catRow = document.getElementById('manualPayCatChoice');
     const category = catRow ? (catRow.dataset.value || catRow.querySelector('.active').dataset.val) : p.category;
     if(!description||!amount){ alert('Açıklama ve tutar gerekli.'); return; }
-    p.description=description; p.amount=amount; p.date=date; p.category=category;
+    p.description=description; p.amount=amount; p.date=date; p.ym=date.slice(0,7); p.category=category;
     save(); closeModal(); render(); return;
   }
   if(action==='delete-manual-payment'){
@@ -4821,8 +4870,7 @@ document.body.addEventListener('click', function(e){
       const st = state.cardStatements.find(s=>s.id===t.dataset.key);
       const card = state.cards.find(c=>c.id===t.dataset.ref);
       if(st && card){
-        if(st.status==='odendi'){ st.status='bekliyor'; card.totalDebt=(card.totalDebt||0)+st.amount; }
-        else { st.status='odendi'; card.totalDebt=Math.max(0,(card.totalDebt||0)-st.amount); }
+        if(st.status==='odendi') unpayCard(card, st); else payCard(card, st);
         save(); render();
       }
       return;
@@ -4839,18 +4887,11 @@ document.body.addEventListener('click', function(e){
     }
     if(kind==='kmh'){
       // Aylık sayfadaki hızlı geçiş: o an ayrılmış Ödenecek Borç tutarını öder/geri açar.
-      // Toplam Borç'un tamamını değil, sadece bu dönem için planlanan tutarı etkiler.
+      // Toplam Borç'un tamamını değil, sadece bu dönem için planlanan tutarı etkiler (KMH ayarlarındaki
+      // "Ödendi Olarak İşaretle" ile aynı hesap).
       const k = state.kmhAccounts.find(x=>x.id===t.dataset.ref);
       if(k){
-        if((k.plannedPayment||0) <= 0 && k.lastPlanned){
-          k.plannedPayment = k.lastPlanned;
-          k.debt = (k.debt||0) + k.lastPlanned;
-          k.lastPlanned = 0;
-        } else if((k.plannedPayment||0) > 0){
-          k.lastPlanned = k.plannedPayment;
-          k.debt = Math.max(0, (k.debt||0) - k.plannedPayment);
-          k.plannedPayment = 0;
-        }
+        if((k.plannedPayment||0) > 0) payKmh(k); else unpayKmh(k);
         save(); render();
       }
       return;
@@ -4874,22 +4915,49 @@ function numVal(id){ const v=parseFloat(val(id)); return isNaN(v)?0:v; }
 function tlVal(id){
   const el = document.getElementById(id);
   if(!el) return 0;
-  const digits = el.value.replace(/\D/g,'');
-  return digits ? parseInt(digits,10) : 0;
+  return parseTLInput(el.value);
+}
+// "1.250,50" -> 1250.5 (nokta binlik ayırıcı, virgül kuruş).
+function parseTLInput(v){
+  const n = parseFloat(String(v).replace(/[^\d,]/g,'').replace(',', '.'));
+  return isNaN(n) ? 0 : Math.round(n*100)/100;
+}
+function formatTLText(v){
+  const c = v.indexOf(',');
+  const whole = (c<0 ? v : v.slice(0,c)).replace(/\D/g,'');
+  if(c<0) return whole ? Number(whole).toLocaleString('tr-TR') : '';
+  return Number(whole||0).toLocaleString('tr-TR') + ',' + v.slice(c+1).replace(/\D/g,'').slice(0,2);
 }
 function formatTLInputLive(el){
-  el.addEventListener('input', ()=>{
-    const digits = el.value.replace(/\D/g,'');
-    el.value = digits ? Number(digits).toLocaleString('tr-TR') : '';
+  el.addEventListener('input', e=>{
+    let v = el.value, right = v.length - (el.selectionStart==null ? v.length : el.selectionStart);
+    // Klavyede virgül yoksa yazılan nokta da kuruş ayırıcısıdır; "1250.50" biçiminde yapıştırılan da öyle okunur.
+    if(e.data==='.' && !v.includes(',')){ const p = v.length-right-1; v = v.slice(0,p)+','+v.slice(p+1); }
+    else if(e.inputType==='insertFromPaste' && !v.includes(',')) v = v.replace(/\.(\d{1,2})\s*$/, ',$1');
+    el.value = formatTLText(v);
+    const pos = Math.max(0, el.value.length-right);
+    try{ el.setSelectionRange(pos,pos); }catch(_){}
   });
+}
+// Faiz oranı: yalnız rakam ve tek virgül ("3,5"); binlik ayırıcı eklenmez.
+function formatRateInputLive(el){
+  el.addEventListener('input', ()=>{
+    const v = el.value.replace(/\./g,',').replace(/[^\d,]/g,''), c = v.indexOf(',');
+    const t = c<0 ? v : v.slice(0,c+1)+v.slice(c+1).replace(/,/g,'');
+    if(t!==el.value) el.value = t;
+  });
+}
+function initNumberInputs(root){
+  root.querySelectorAll('.tl-input').forEach(formatTLInputLive);
+  root.querySelectorAll('.rate-input').forEach(formatRateInputLive);
 }
 
 let activeInlineCommit = null;
 function startIncomeEdit(spanEl){
   const current = state.monthlyIncome||0;
-  spanEl.innerHTML = `<input type="text" inputmode="numeric" class="fin-inline-input">`;
+  spanEl.innerHTML = `<input type="text" inputmode="decimal" class="fin-inline-input">`;
   const inp = spanEl.querySelector('input');
-  inp.value = current ? current.toLocaleString('tr-TR') : '';
+  inp.value = current ? current.toLocaleString('tr-TR',{maximumFractionDigits:2}) : '';
   formatTLInputLive(inp);
   inp.focus(); inp.select();
   let committed = false;
@@ -4897,8 +4965,7 @@ function startIncomeEdit(spanEl){
     if(committed) return;
     committed = true;
     activeInlineCommit = null;
-    const digits = inp.value.replace(/\D/g,'');
-    state.monthlyIncome = digits ? parseInt(digits,10) : 0;
+    state.monthlyIncome = parseTLInput(inp.value);
     save(); render();
   }
   activeInlineCommit = commit;
@@ -4914,9 +4981,9 @@ function startInlineEdit(entityId, field, spanEl){
   else if(field==='kmhDebt') current = card.debt||0;
   else if(field==='kmhPlanned') current = card.plannedPayment||0;
   else if(field==='amount'){ const st = cardStatement(entityId, state.selectedMonth); current = st?st.amount:0; }
-  spanEl.innerHTML = `<input type="text" inputmode="numeric" class="cc-inline-input">`;
+  spanEl.innerHTML = `<input type="text" inputmode="decimal" class="cc-inline-input">`;
   const inp = spanEl.querySelector('input');
-  inp.value = current ? current.toLocaleString('tr-TR') : '';
+  inp.value = current ? current.toLocaleString('tr-TR',{maximumFractionDigits:2}) : '';
   formatTLInputLive(inp);
   inp.focus(); inp.select();
   let committed = false;
@@ -4924,10 +4991,13 @@ function startInlineEdit(entityId, field, spanEl){
     if(committed) return;
     committed = true;
     activeInlineCommit = null;
-    const digits = inp.value.replace(/\D/g,'');
-    const amount = digits ? parseInt(digits,10) : 0;
+    const amount = parseTLInput(inp.value);
     if(field==='totalDebt'){ card.totalDebt = amount; }
-    else if(field==='kmhDebt'){ card.debt = amount; }
+    else if(field==='kmhDebt'){
+      const delta = round2(amount - (card.debt||0));
+      if(delta!==0) (card.transactions = card.transactions||[]).push({ date:todayStr(), amount:delta });
+      card.debt = amount;
+    }
     else if(field==='kmhPlanned'){ card.plannedPayment = amount; }
     else if(field==='amount'){
       const st = cardStatement(entityId, state.selectedMonth);
