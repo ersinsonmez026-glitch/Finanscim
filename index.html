@@ -1864,12 +1864,12 @@ function ensureGirisGreeting(){
   }, 40);
 }
 
-function askConfirm(message, onYes){
+function askConfirm(message, onYes, yesLabel){
   const overlay = document.createElement('div');
   overlay.className = 'confirm-overlay';
   overlay.innerHTML = `<div class="confirm-box">
       <p>${esc(message)}</p>
-      <button class="danger-btn" id="confirmYesBtn">Evet, Sil</button>
+      <button class="danger-btn" id="confirmYesBtn">${esc(yesLabel||'Evet, Sil')}</button>
       <button class="cancel-btn" id="confirmNoBtn">Vazgeç</button>
     </div>`;
   document.body.appendChild(overlay);
@@ -1983,6 +1983,8 @@ function render(){
   }
   if(ui.page==='giris'){
     attachLockFocus($content);
+    const sr = document.getElementById('setupRestoreInput');
+    if(sr) sr.addEventListener('change', ()=>{ const file = sr.files && sr.files[0]; if(file) importBackupFile(file); sr.value=''; });
   }
   if(ui.page==='settings'){
     const rf = document.getElementById('restoreFileInput');
@@ -2736,31 +2738,56 @@ function applyTheme(mode){
   else root.removeAttribute('data-theme');
 }
 
-function exportBackup(){
-  try{
-    const data = JSON.stringify(state, null, 2);
-    const blob = new Blob([data], {type:'application/json'});
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    const stamp = new Date().toISOString().slice(0,10);
-    a.href = url; a.download = 'financim-yedek-' + stamp + '.json';
-    document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(()=>URL.revokeObjectURL(url), 4000);
-  }catch(e){ console.error('[Finansçım/Yedekle] Hata:', e); }
+function downloadBackupFile(name){
+  const blob = new Blob([JSON.stringify(state, null, 2)], {type:'application/json'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=>URL.revokeObjectURL(url), 4000);
+  try{ localStorage.setItem(AUTO_BACKUP_KEY, JSON.stringify({ sig:backupSignature(), at:Date.now() })); }catch(e){}
 }
+function exportBackup(){
+  try{ downloadBackupFile('financim-yedek-' + todayStr() + '.json'); }
+  catch(e){ console.error('[Finansçım/Yedekle] Hata:', e); }
+}
+// ---------- AÇILIŞTA OTOMATİK YEDEK ----------
+// Uygulama açılıp kilidi geçildikten sonraki ilk dokunuşta, son yedekten beri kayıtlar değiştiyse yedek dosyası
+// telefonun İndirilenler klasörüne iner. (Tarayıcı dokunuş olmadan dosya indirmeye izin vermeyebilir.) Bu dosya
+// site verileri temizlense de silinmez. APK'nın kendi otomatik yedeği var, orada çalışmaz.
+const AUTO_BACKUP_KEY = 'finanscim-otomatik-yedek';
+const AUTO_BACKUP_FIELDS = ['loans','loanStatus','cards','cardStatements','kmhAccounts','bills','billOverrides','debts','manualPayments','monthlyIncome','userName'];
+function backupSignature(){
+  const str = JSON.stringify(AUTO_BACKUP_FIELDS.map(k=>state[k]));
+  let h = 5381; for(let i=0;i<str.length;i++) h = (Math.imul(h,33) ^ str.charCodeAt(i)) >>> 0;
+  return str.length+'-'+h.toString(36);
+}
+function lastBackupInfo(){ try{ return JSON.parse(localStorage.getItem(AUTO_BACKUP_KEY)||'null'); }catch(e){ return null; } }
+let _autoBackupDone = false;
+function autoBackupOnOpen(){
+  if(_autoBackupDone || window.Capacitor || state.autoBackupOff || !mirrorReady || needsMandatorySetup() || isLocked()) return;
+  _autoBackupDone = true;
+  const hasData = ['loans','cards','kmhAccounts','bills','debts','manualPayments'].some(k=>(state[k]||[]).length);
+  const last = lastBackupInfo();
+  if(!hasData || (last && last.sig===backupSignature())) return;
+  const n = new Date(), hm = String(n.getHours()).padStart(2,'0')+String(n.getMinutes()).padStart(2,'0');
+  try{ downloadBackupFile('finanscim-otomatik-yedek-'+todayStr()+'-'+hm+'.json'); }catch(e){ console.error('auto backup failed', e); }
+}
+document.addEventListener('click', autoBackupOnOpen);
 function importBackupFile(file){
   const reader = new FileReader();
   reader.onload = function(){
     try{
       const obj = JSON.parse(reader.result);
-      if(!obj || typeof obj!=='object') throw new Error('Geçersiz dosya');
+      if(!obj || typeof obj!=='object' || !Array.isArray(obj.loans) || !obj.appLock) throw new Error('Geçersiz dosya');
       askConfirm('Mevcut tüm veriler, seçtiğiniz yedek dosyasıyla değiştirilecek. Devam etmek istiyor musunuz?', ()=>{
         state = Object.assign({}, load(), obj);
         save();
+        state = load(); lockFlow = null; // eski yedeklerdeki kayıtlar da güncel biçime çevrilir
         applyTheme(state.uiTheme||'system');
         markActive();
         navigate('settings');
-      });
+      }, 'Evet, Yükle');
     }catch(e){
       alert('Dosya okunamadı veya geçerli bir Finansçım yedeği değil.');
     }
@@ -3459,6 +3486,10 @@ function renderSettings(){
         <button class="data-action-btn" data-action="export-excel"><span aria-hidden="true">📊</span><span>Excel'e Aktar</span></button>
         <button class="data-action-btn data-action-danger" data-action="open-data-delete"><span aria-hidden="true">🗑️</span><span>Sil</span></button>
       </div>
+      <div class="settings-row">
+        <span>Açılışta Otomatik Yedek<br><small style="color:var(--ink-soft);">${lastBackupInfo()?'Son yedek: '+new Date(lastBackupInfo().at).toLocaleString('tr-TR',{day:'numeric',month:'long',hour:'2-digit',minute:'2-digit'}):'Kayıtlar değiştiyse İndirilenler klasörüne iner'}</small></span>
+        <div class="switch ${state.autoBackupOff?'':'on'}" data-action="toggle-auto-backup"><div class="knob"></div></div>
+      </div>
       <input type="file" id="restoreFileInput" accept="application/json" style="display:none;">
       </div></div>
     </div>
@@ -3702,7 +3733,9 @@ function buildLockBoxHtml(f){
       </div>
       <div class="field" style="text-align:left;"><label>Cevabınız</label><input id="pinAInput" type="text" autocomplete="off" placeholder="Cevap" value="${f.answer?esc(f.answer):''}"></div>
       ${f.error?`<p class="pin-error">${esc(f.error)}</p>`:''}
-      <button class="save-btn" style="margin-top:6px;" data-action="pin-save-combined">Devam Et</button>`;
+      <button class="save-btn" style="margin-top:6px;" data-action="pin-save-combined">Devam Et</button>
+      <button class="cancel-btn" style="margin-top:8px;" data-action="setup-restore">📥 Yedekten geri yükle</button>
+      <input type="file" id="setupRestoreInput" accept="application/json,.json" style="display:none;">`;
   } else if(f.mode==='askName'){
     title='Merhaba!'; sub='Size nasıl hitap edelim?';
     body = `<div class="field" style="text-align:left;">
@@ -4441,6 +4474,7 @@ document.body.addEventListener('click', function(e){
   if(action==='pin-cancel'){ endLockFlow(); return; }
   if(action==='pin-check-answer'){ checkForgotAnswer(); return; }
   if(action==='pin-save-name'){ saveEnteredName(); return; }
+  if(action==='setup-restore'){ const inp = document.getElementById('setupRestoreInput'); if(inp) inp.click(); return; }
   if(action==='pin-save-combined'){ saveCombinedSetup(); return; }
   if(action==='pin-save-question'){ saveNewSecurityQuestion(); return; }
   if(action==='pin-confirm-delete'){ performDataDelete(); return; }
@@ -4455,6 +4489,7 @@ document.body.addEventListener('click', function(e){
   }
   if(action==='set-theme'){ state.uiTheme = t.dataset.theme; save(); applyTheme(state.uiTheme); render(); return; }
   if(action==='toggle-notif-enabled'){ state.notifEnabled = !(state.notifEnabled!==false); save(); markActive(); render(); return; }
+  if(action==='toggle-auto-backup'){ state.autoBackupOff = !state.autoBackupOff; save(); render(); return; }
   if(action==='toggle-notif-sound'){ state.notifSoundEnabled = !state.notifSoundEnabled; save(); markActive(); render(); return; }
   if(action==='set-notif-days'){ state.notifDaysAhead = Number(t.dataset.days); save(); markActive(); render(); return; }
   if(action==='request-notif-permission'){
