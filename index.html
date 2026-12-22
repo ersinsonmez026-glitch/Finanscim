@@ -1334,7 +1334,10 @@ function load(){
   try{
     const raw = localStorage.getItem(STORAGE_KEY);
     if(raw) s = Object.assign(defaults, JSON.parse(raw));
-  }catch(e){ console.error('load failed', e); }
+  }catch(e){
+    console.error('load failed', e);
+    try{ const bad = localStorage.getItem(STORAGE_KEY); if(bad) localStorage.setItem(STORAGE_KEY+'-bozuk', bad); }catch(_){}
+  }
   // Aylık sayfada "önceki/sonraki ay" ile gezinilen ay (selectedMonth) oturum İÇİNDE kalıcı
   // olarak saklanıyordu, ama bu, uygulama başka bir ayda kapatılıp SONRA (başka bir gün/ay)
   // yeniden açıldığında seçili ayın gerçek "bu ay"ın gerisinde/ilerisinde donup kalmasına yol
@@ -1378,9 +1381,67 @@ function testStorageWorks(){
   }catch(e){ return false; }
 }
 let storageBroken = !testStorageWorks();
+// ---------- VERİ KORUMASI ----------
+// Kayıt ayrıca tarayıcının ikinci deposuna (IndexedDB) kopyalanır: son hâl + son 7 günün kopyası. Ana kayıt
+// boş ya da bozuk açılırsa buradan geri yüklenir. (Tarayıcının "site verilerini temizle" işlemi ikisini de siler;
+// ona karşı tek güvence dışarı alınan yedek dosyasıdır.)
+let lastRaw = null, _mirrorTimer = null, mirrorReady = false;
+function mirrorStore(mode, fn){
+  return new Promise((res, rej)=>{
+    const o = indexedDB.open('finanscim-yedek', 1);
+    o.onupgradeneeded = ()=>o.result.createObjectStore('k');
+    o.onerror = ()=>rej(o.error);
+    o.onsuccess = ()=>{
+      const db = o.result, tx = db.transaction('k', mode), r = fn(tx.objectStore('k'));
+      tx.oncomplete = ()=>{ db.close(); res(r && r.result); };
+      tx.onerror = tx.onabort = ()=>{ db.close(); rej(tx.error); };
+    };
+  });
+}
+function mirrorSoon(){
+  if(!mirrorReady) return; // açılış kontrolü bitmeden boş kayıt sağlam kopyanın üstüne yazılmasın
+  clearTimeout(_mirrorTimer); _mirrorTimer = setTimeout(mirrorNow, 400);
+}
+function mirrorNow(){
+  clearTimeout(_mirrorTimer);
+  if(!mirrorReady || needsMandatorySetup()) return;
+  const raw = JSON.stringify(state), limit = addDaysStr(todayStr(), -7);
+  mirrorStore('readwrite', st=>{
+    st.put(raw, 'son'); st.put(raw, 'gun-'+todayStr());
+    st.delete(IDBKeyRange.bound('gun-', 'gun-'+limit));
+  }).catch(e=>console.error('mirror failed', e));
+}
+async function restoreFromMirror(){
+  try{
+    if(needsMandatorySetup()){
+      const raw = await mirrorStore('readonly', st=>st.get('son'));
+      const obj = raw ? JSON.parse(raw) : null;
+      if(obj && obj.appLock && obj.appLock.pinHash && needsMandatorySetup()){
+        localStorage.setItem(STORAGE_KEY, raw);
+        state = load(); lockFlow = null; applyTheme(state.uiTheme||'system'); render();
+        console.log('[Finansçım] Kayıt ikinci kopyadan geri yüklendi');
+      }
+    }
+  }catch(e){ console.error('restore failed', e); }
+  mirrorReady = true; mirrorSoon();
+}
+// Uygulama iki yerde açıksa (sekme + ana ekran simgesi) eski kopya, diğerinde girilen kaydı ezmesin.
+function syncFromStorage(){
+  let raw = null;
+  try{ raw = localStorage.getItem(STORAGE_KEY); }catch(e){ return; }
+  if(!raw || raw===lastRaw) return;
+  try{ JSON.parse(raw); }catch(e){ return; }
+  const ym = state.selectedMonth;
+  state = load(); state.selectedMonth = ym; lastRaw = raw;
+  if(!$modalBackdrop.classList.contains('open') && !/Add$/.test(ui.page)) render();
+}
+window.addEventListener('storage', e=>{ if(e.key===STORAGE_KEY && e.newValue) syncFromStorage(); });
+document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) syncFromStorage(); });
 function save(){
   try{
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    lastRaw = JSON.stringify(state);
+    localStorage.setItem(STORAGE_KEY, lastRaw);
+    mirrorSoon();
     const verify = localStorage.getItem(STORAGE_KEY);
     if(!verify){ storageBroken = true; showStorageWarning(); }
     else{ updateLastSavedLabel(); }
@@ -3281,6 +3342,8 @@ async function exportToExcel(){
 }
 function performDataDelete(){
   try{ localStorage.removeItem(STORAGE_KEY); }catch(e){}
+  clearTimeout(_mirrorTimer);
+  mirrorStore('readwrite', st=>st.clear()).catch(()=>{}); // kullanıcı bilerek sildi: kopyalar da silinir
   sessionUnlocked = false;
   endLockFlow();
   state = load();
@@ -4978,6 +5041,7 @@ state.visitCount = (state.visitCount||0) + 1;
 save();
 render();
 fetchLiveRates();
+restoreFromMirror();
 handleMailRedirectReturn();
 // Kaydırma hareketiyle geri/ileri gezinme: ekranı sağdan sola çekmek geri, soldan sağa çekmek
 // ileri gider. Kurum çipleri (.bank-grid) ve gün/tarih tekerlekleri (.wheel-col) kendi içinde
@@ -5433,8 +5497,11 @@ function renderAI(){
 
 function flushAndSave(){
   if(activeInlineCommit) activeInlineCommit();
-  save();
+  // Başka bir sekmede daha yeni kayıt varsa onu ezme.
+  try{ const raw = localStorage.getItem(STORAGE_KEY); if(raw && lastRaw && raw!==lastRaw) return; }catch(e){}
+  save(); mirrorNow();
 }
+try{ if(navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(()=>{}); }catch(e){}
 document.addEventListener('visibilitychange', ()=>{ if(document.hidden) flushAndSave(); });
 window.addEventListener('pagehide', flushAndSave);
 window.addEventListener('beforeunload', flushAndSave);
