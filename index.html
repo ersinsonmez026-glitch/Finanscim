@@ -1903,6 +1903,10 @@ function initLongPress(container){
 }
 
 function render(){
+  // Kurulum/PIN tamamlandıysa ara giriş (logo + bildirim) sayfası yok: doğrudan Ana Sayfa.
+  if(ui.page==='giris' && !needsMandatorySetup() && !isLocked()){
+    ui.page='home'; lockFlow=null; appLockedNow=false; maybeAutoScanMail();
+  }
   $fab.style.display='none';
   $headerAction.style.display='none';
   updateNotifBadge();
@@ -2899,7 +2903,7 @@ async function handleMailRedirectReturn(){
       state.mailScan.connected = true;
       state.mailScan.account = result.account.username || result.account.name || '';
       save();
-      if(ui.page==='giris' || ui.page==='settings') render();
+      if(ui.page==='home' || ui.page==='settings') render(); else updateNotifBadge();
       scanMailSilently();
     }
   }catch(e){
@@ -3029,7 +3033,7 @@ async function scanMailSilently(manual){
       state.mailScan.seenIds = Array.from(seen).concat(found.map(f=>f.id)).slice(-500);
     }
     save();
-    if(ui.page==='giris' || ui.page==='settings') render();
+    if(ui.page==='home' || ui.page==='settings') render(); else updateNotifBadge();
     if(manual && found.length===0){
       // Teşhis amaçlı: hangi tarih aralığının tarandığını gösteriyoruz, böylece aranan mail o
       // aralığın dışında mı kaldı yoksa metin içinde mi bulunamadı ayırt edilebilsin.
@@ -3967,7 +3971,7 @@ function closeModal(){ $modalBackdrop.classList.remove('open'); $modalSheet.inne
 const TIPS_LIST = [
   { icon:'🔒', title:'PIN ile Güvenlik', text:'Ayarlar > Güvenlik bölümünden 4 haneli bir PIN belirleyip uygulamanın açılışta kilitlenmesini sağlayabilirsiniz. Veri yedekleme, geri yükleme ve silme işlemleri için PIN her zaman istenir.' },
   { icon:'💾', title:'Yedekleme ve Geri Yükleme', text:'Verilerinizi Ayarlar bölümünden dışa aktararak yedekleyebilir, telefon değişikliğinde veya veri kaybında aynı dosyayla geri yükleyebilirsiniz.' },
-  { icon:'🔔', title:'Bildirimler', text:'Giriş ekranındaki zil simgesi, yaklaşan veya geciken ödemelerinizi gösterir. Hatırlatma süresini Ayarlar\'dan 1, 3 veya 5 gün olarak ayarlayabilirsiniz.' },
+  { icon:'🔔', title:'Bildirimler', text:'Üstteki zil simgesi, yaklaşan veya geciken ödemelerinizi gösterir. Hatırlatma süresini Ayarlar\'dan 1, 3 veya 5 gün olarak ayarlayabilirsiniz.' },
   { icon:'👆', title:'Hızlı Gezinme', text:'Ekranı sağdan sola kaydırarak geri, soldan sağa kaydırarak ileri gidebilirsiniz. Sayfa başlığındaki ok simgesine dokunmak da aynı şekilde geri götürür.' },
   { icon:'✏️', title:'Görmek ve Düzenlemek İçin Dokunun', text:'Ana sayfadaki kredi, kredi kartı, abonelik, KMH ve borç/alacak satırlarına dokunarak ilgili sayfaya gidip detayları görebilir ve düzenleyebilirsiniz.' },
   { icon:'📊', title:'Piyasa Rakamları', text:'Altın ve döviz kurları uygulama her açıldığında otomatik güncellenir; Piyasa panelindeki güncelle butonuna basarak istediğiniz zaman elle de yenileyebilirsiniz.' },
@@ -4295,9 +4299,11 @@ const modalTemplates = {
     return `
     <h3>Bildirimler</h3>
     ${total===0 ? '<p style="color:var(--ink-soft);font-size:13.5px;margin:0 0 14px;">Şu an yaklaşan veya gecikmiş bir ödeme yok.</p>' : '<p style="font-size:11px;color:var(--ink-soft);margin:-6px 0 12px;">Kaldırmak için sola kaydır.</p>'}
+    ${mailPendingBannerHtml()}
     ${section('🔴 Süresi Geçti', n.overdue, 'overdue')}
     ${section('🟠 Bugün Son Gün', n.dueToday, 'today')}
-    ${section('🟡 Yaklaşan (5 gün içinde)', n.soon, 'soon')}
+    ${section('🟡 Yaklaşan ('+(state.notifDaysAhead||5)+' gün içinde)', n.soon, 'soon')}
+    ${total?'<button class="save-btn" data-action="dismiss-all-notifs">✓ Tümünü Okundu Yap</button>':''}
     <button class="cancel-btn" data-action="close-modal">Kapat</button>
   `; },
   mailScan(){
@@ -4332,7 +4338,7 @@ if($content){
   }, { passive:true });
 }
 document.getElementById('navAiBtn').addEventListener('click', ()=> navigate('ai'));
-document.getElementById('notifBell').addEventListener('click', ()=> navigate('giris'));
+document.getElementById('notifBell').addEventListener('click', ()=> openModal('notifications'));
 document.getElementById('downloadBtn').addEventListener('click', async ()=>{
   try{
     if(typeof claude === 'undefined' || !claude.use){
@@ -4533,7 +4539,7 @@ document.body.addEventListener('click', function(e){
     const n = getNotifications();
     const keys = [...n.overdue, ...n.dueToday, ...n.soon].map(x=>x.key);
     state.dismissedNotifs = Array.from(new Set([...(state.dismissedNotifs||[]), ...keys]));
-    save(); render();
+    save(); closeModal(); render();
     return;
   }
   if(action==='giris-exit'){
